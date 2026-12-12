@@ -831,3 +831,133 @@ async fn backup_export_import_round_trip() {
     cancel.cancel();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn clear_server_history_endpoint_enforces_auth_and_scopes() {
+    let fixture = setup_primary("http-clear-history", false).await;
+    insert_user(&fixture.db, "alice", true);
+    let user_id = user_id_by_login(&fixture.db, "alice");
+    let ro_tok = insert_api_token(&fixture.db, user_id, "read");
+    let rw_tok = insert_api_token(&fixture.db, user_id, "write");
+    admin_db_seed(&fixture, 8, "node-8", "");
+    let node7 = vec![0x77u8; 16];
+    let node8 = vec![0x88u8; 16];
+    fixture
+        .db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO server_node_bindings (server_id, node_uuid, valid_from, current, reason) \
+                 VALUES (7, ?1, 0, 1, 'enroll'), (8, ?2, 0, 1, 'enroll')",
+                rusqlite::params![&node7, &node8],
+            )?;
+            tx.execute(
+                "INSERT INTO monitors (id, name, type, target, duration, cover, enable_show_in_service) \
+                 VALUES (1, 'Google', 2, '192.0.2.1', 30, 0, 1), (2, 'Cloudflare', 2, '198.51.100.1', 30, 0, 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO monitor_histories (created_at, monitor_id, server_id, avg_delay, up, down) \
+                 VALUES (CURRENT_TIMESTAMP, 1, 7, 0.0, 0, 2), \
+                        (CURRENT_TIMESTAMP, 2, 7, 0.0, 0, 2), \
+                        (CURRENT_TIMESTAMP, 1, 8, 12.5, 2, 0)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO probe_latests (collector_uuid, server_id, sampled_at, reachable) VALUES ('c1', 7, 100, 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO state_rollups (node_uuid, resolution, window_start, window_end, sample_count, payload) \
+                 VALUES (?1, '1m', 60, 120, 1, X'00')",
+                [&node7],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    fixture.state.telemetry_store().shared_states().add(
+        &[1u8; 16],
+        &node7,
+        1_000,
+        &santaizi_dashboard::proto::State::default(),
+    );
+
+    let (port, cancel, server) = spawn_http(&fixture).await;
+    let base = base_url(port);
+
+    // 1) 只读 API Token 必须被拒 (403)
+    let ro = client()
+        .post(format!("{base}/api/v2/admin/servers/7/clear-history"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {ro_tok}"))
+        .json(&serde_json::json!({ "scopes": ["monitor"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro.status(), 403);
+
+    // 2) 非法 scope → 400
+    let bad = client()
+        .post(format!("{base}/api/v2/admin/servers/7/clear-history"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {rw_tok}"))
+        .json(&serde_json::json!({ "scopes": ["bogus"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // 3) 空体默认只清 server 7 的 monitor_histories，不影响 probe/metrics 与 server 8
+    let ok = client()
+        .post(format!("{base}/api/v2/admin/servers/7/clear-history"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {rw_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    let body = ok.json::<serde_json::Value>().await.unwrap()["data"].clone();
+    assert_eq!(body["monitor_deleted"], 2);
+    assert_eq!(body["probe_deleted"], 0);
+    assert_eq!(body["metrics_deleted"], 0);
+    assert_eq!(body["deleted"], 2);
+
+    // 4) 清理 probe + metrics 并校验内存 STATE 缓冲一并清空
+    let all = client()
+        .post(format!("{base}/api/v2/admin/servers/7/clear-history"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {rw_tok}"))
+        .json(&serde_json::json!({ "scopes": ["probe", "metrics"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(all.status(), 200);
+    let body = all.json::<serde_json::Value>().await.unwrap()["data"].clone();
+    assert_eq!(body["probe_deleted"], 1);
+    assert_eq!(body["metrics_deleted"], 1);
+    assert_eq!(
+        fixture.state.telemetry_store().shared_states().len(),
+        0,
+        "清理 metrics 时应同步清空内存待聚合样本"
+    );
+
+    // server 8 历史完好
+    let s8_left: i64 = fixture
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM monitor_histories WHERE server_id = 8",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(s8_left, 1);
+
+    // 5) 不存在的服务器 → 404
+    let missing = client()
+        .post(format!("{base}/api/v2/admin/servers/9999/clear-history"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {rw_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    cancel.cancel();
+    let _ = server.await;
+}

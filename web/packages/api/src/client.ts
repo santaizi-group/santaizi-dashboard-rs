@@ -12,8 +12,8 @@ import type {
   DatabaseStatus, BotSettings, BotSettingsWrite, BotChat, BotChatWrite, BotBindCode, BotBindCodeWrite, BotReport, BotReportWrite, BotTest, BotAITest,
 } from './generated/model'
 import type {
-  ApiData, ApiList, CollectorRecord, ResourceQuery, ResourceRecord, ServerRecord,
-  SessionState, SiteBootstrap,
+  ApiData, ApiList, CollectorRecord, ResourceQuery, ResourceRecord, ServerHistoryClearRequest,
+  ServerHistoryClearResult, ServerRecord, SessionState, SiteBootstrap,
 } from './types'
 
 const api = getSantaiziHTTPAPI()
@@ -56,6 +56,8 @@ export const updateServer = (id: number, body: ServerWriteBody) => api.updateSer
 export const deleteServer = (id: number) => api.deleteServer(id)
 export const resetServerSecret = (id: number) => api.resetServerSecret(id).then(value => data<{ secret: string }>(value))
 export const resetServerAvailability = (id: number) => api.resetServerAvailability(id).then(value => data<Record<string, unknown>>(value))
+export const clearServerHistory = (id: number, body: ServerHistoryClearRequest = {}) =>
+  http.post(`/api/v2/admin/servers/${id}/clear-history`, body).then(value => data<ServerHistoryClearResult>(value.data))
 export const batchUpdateServerGroup = (ids: number[], group: string) => api.batchUpdateServerGroup({ ids, group }).then(value => data<Record<string, unknown>>(value))
 export const batchDeleteServers = (ids: number[]) => api.batchDeleteServers({ ids })
 export const updateServerDisplayIndex = (id: number, body: ServerDisplayIndexWriteBody) => api.updateServerDisplayIndex(id, body).then(value => data<ServerRecord>(value))

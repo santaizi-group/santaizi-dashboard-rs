@@ -749,6 +749,118 @@ async fn reset_secret(
     }
 }
 
+/// `POST /api/v2/admin/servers/{serverId}/clear-history`：清理单台主机的历史监控记录。
+async fn clear_server_history(
+    State(shared): State<ApiShared>,
+    AdminUser(_admin): AdminUser,
+    Path(server_id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Response {
+    if server_id <= 0 {
+        return problem(StatusCode::BAD_REQUEST, "invalid_id", "资源 ID 无效");
+    }
+    #[derive(Deserialize, Default)]
+    struct ClearHistoryRequest {
+        #[serde(default)]
+        scopes: Vec<String>,
+        #[serde(default)]
+        monitor_id: Option<i64>,
+    }
+    let request: ClearHistoryRequest = if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        ClearHistoryRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_clear_history",
+                    "请求体不是合法 JSON",
+                );
+            }
+        }
+    };
+    let mut scopes = servers::ServerHistoryClearScopes::default();
+    if request.scopes.is_empty() {
+        scopes.monitor = true;
+    } else {
+        for raw in &request.scopes {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "monitor" => scopes.monitor = true,
+                "probe" => scopes.probe = true,
+                "metrics" => scopes.metrics = true,
+                _ => {
+                    return problem(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_clear_scope",
+                        "清理范围仅支持 monitor、probe、metrics",
+                    );
+                }
+            }
+        }
+    }
+    if scopes.is_empty() {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid_clear_scope",
+            "至少选择一项清理范围",
+        );
+    }
+    let monitor_id = match request.monitor_id {
+        Some(id) if id <= 0 => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_monitor_id",
+                "monitor_id 无效",
+            );
+        }
+        Some(_) if !scopes.monitor => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_clear_scope",
+                "指定 monitor_id 时必须包含 monitor 范围",
+            );
+        }
+        other => other,
+    };
+
+    let outcome = blocking_write(&shared.db, move |tx| {
+        servers::clear_server_history(tx, server_id, &scopes, monitor_id)
+    })
+    .await;
+    match outcome {
+        Ok(Some(cleared)) => {
+            if scopes.monitor
+                && let Some(monitor) = &shared.monitor
+            {
+                monitor.clear_server_state(server_id, monitor_id);
+            }
+            if scopes.metrics
+                && let Some(store) = &shared.telemetry_store
+            {
+                store.shared_states().remove_for_nodes(&cleared.node_uuids);
+            }
+            data_json(json!({
+                "server_id": server_id,
+                "scopes": scopes.labels(),
+                "deleted": cleared.total_deleted(),
+                "monitor_deleted": cleared.monitor_deleted,
+                "probe_deleted": cleared.probe_deleted,
+                "metrics_deleted": cleared.metrics_deleted,
+            }))
+        }
+        Ok(None) => problem(StatusCode::NOT_FOUND, "server_not_found", "服务器不存在"),
+        Err(err) => {
+            tracing::warn!(error = %err, server_id, "clear server history failed");
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "clear_history_failed",
+                "清理历史监控记录失败",
+            )
+        }
+    }
+}
+
 /// `POST /api/v2/admin/servers/{serverId}/reset-availability`。
 async fn reset_availability(
     State(shared): State<ApiShared>,
@@ -1369,6 +1481,10 @@ pub fn routes() -> axum::Router<ApiShared> {
         .route(
             "/api/v2/admin/servers/{serverId}/reset-availability",
             post(reset_availability),
+        )
+        .route(
+            "/api/v2/admin/servers/{serverId}/clear-history",
+            post(clear_server_history),
         )
         .route(
             "/api/v2/admin/servers/{serverId}/credential",

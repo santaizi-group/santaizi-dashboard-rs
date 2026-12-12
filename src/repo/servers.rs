@@ -587,6 +587,139 @@ pub fn reset_availability(
     Ok(deleted)
 }
 
+/// 单台主机历史监控记录清理范围。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerHistoryClearScopes {
+    /// 服务与网络监控历史（`monitor_histories`）。
+    pub monitor: bool,
+    /// 从端探测历史（`probe_*`）。
+    pub probe: bool,
+    /// 系统资源指标与遥测事件历史（`state_rollups` / `transfers` / `connection_latency_*` / `telemetry_*`；
+    /// 保留 `servers`、`server_runtimes`、`server_node_bindings`、`telemetry_ingest_cursors`、
+    /// `telemetry_sequence_receipts`、`traffic_policies` 与离线历史）。
+    pub metrics: bool,
+}
+
+impl ServerHistoryClearScopes {
+    pub fn is_empty(&self) -> bool {
+        !self.monitor && !self.probe && !self.metrics
+    }
+
+    pub fn labels(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.monitor {
+            out.push("monitor");
+        }
+        if self.probe {
+            out.push("probe");
+        }
+        if self.metrics {
+            out.push("metrics");
+        }
+        out
+    }
+}
+
+/// 单台主机历史监控记录清理统计（附带受影响 `node_uuid` 供调用方清内存缓冲）。
+#[derive(Debug, Clone, Default)]
+pub struct ServerHistoryClearOutcome {
+    pub monitor_deleted: i64,
+    pub probe_deleted: i64,
+    pub metrics_deleted: i64,
+    pub node_uuids: Vec<Vec<u8>>,
+}
+
+impl ServerHistoryClearOutcome {
+    pub fn total_deleted(&self) -> i64 {
+        self.monitor_deleted + self.probe_deleted + self.metrics_deleted
+    }
+}
+
+/// 清理单台主机的历史监控记录；服务器不存在时返回 `Ok(None)`。
+pub fn clear_server_history(
+    tx: &Transaction<'_>,
+    server_id: i64,
+    scopes: &ServerHistoryClearScopes,
+    monitor_id: Option<i64>,
+) -> anyhow::Result<Option<ServerHistoryClearOutcome>> {
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM servers WHERE id = ?1 AND deleted_at IS NULL",
+            [server_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Ok(None);
+    }
+
+    let mut outcome = ServerHistoryClearOutcome::default();
+    if scopes.monitor {
+        let affected = match monitor_id {
+            Some(mid) => tx.execute(
+                "DELETE FROM monitor_histories WHERE server_id = ?1 AND monitor_id = ?2",
+                rusqlite::params![server_id, mid],
+            )?,
+            None => tx.execute(
+                "DELETE FROM monitor_histories WHERE server_id = ?1",
+                [server_id],
+            )?,
+        };
+        outcome.monitor_deleted += affected as i64;
+    }
+
+    if scopes.probe {
+        for sql in [
+            "DELETE FROM probe_sample_buckets WHERE server_id = ?1",
+            "DELETE FROM probe_latests WHERE server_id = ?1",
+            "DELETE FROM probe_traces WHERE server_id = ?1",
+            "DELETE FROM probe_routes WHERE server_id = ?1",
+            "DELETE FROM probe_route_jobs WHERE server_id = ?1",
+            "DELETE FROM probe_alert_states WHERE server_id = ?1",
+        ] {
+            outcome.probe_deleted += tx.execute(sql, [server_id])? as i64;
+        }
+    }
+
+    if scopes.metrics {
+        let mut node_stmt = tx.prepare(
+            "SELECT DISTINCT node_uuid FROM server_node_bindings WHERE server_id = ?1 \
+             UNION \
+             SELECT current_node_uuid FROM server_runtimes WHERE server_id = ?1 AND current_node_uuid IS NOT NULL",
+        )?;
+        let nodes = node_stmt
+            .query_map([server_id], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(node_stmt);
+        outcome.node_uuids = nodes.into_iter().filter(|node| !node.is_empty()).collect();
+
+        outcome.metrics_deleted +=
+            tx.execute("DELETE FROM transfers WHERE server_id = ?1", [server_id])? as i64;
+        tx.execute(
+            "DELETE FROM traffic_policy_states WHERE policy_id IN \
+             (SELECT id FROM traffic_policies WHERE server_id = ?1)",
+            [server_id],
+        )?;
+        // 不触碰 `telemetry_ingest_cursors` 与 `telemetry_sequence_receipts`：
+        // 它们维护 WAL 确认游标，删除会导致探针重放或误报数据丢失。
+        for node_uuid in &outcome.node_uuids {
+            for sql in [
+                "DELETE FROM state_rollups WHERE node_uuid = ?1",
+                "DELETE FROM connection_latency_buckets WHERE node_uuid = ?1",
+                "DELETE FROM connection_latency_cursors WHERE node_uuid = ?1",
+                "DELETE FROM telemetry_observations WHERE node_uuid = ?1",
+                "DELETE FROM telemetry_events WHERE node_uuid = ?1",
+                "DELETE FROM telemetry_gaps WHERE node_uuid = ?1",
+                "DELETE FROM telemetry_alerts WHERE node_uuid = ?1",
+            ] {
+                outcome.metrics_deleted += tx.execute(sql, [node_uuid])? as i64;
+            }
+        }
+    }
+
+    Ok(Some(outcome))
+}
+
 /// 分组清单（Go `v2ListServerGroups`）：tag 计数，空组名排最后。
 pub fn list_groups(conn: &Connection) -> anyhow::Result<Vec<(String, i64)>> {
     let mut stmt = conn.prepare(
@@ -820,6 +953,138 @@ mod tests {
             )?;
             assert_eq!(total, 1);
             assert_eq!(rows[0].public.id, 1);
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clear_server_history_is_scoped_to_target_server_and_selected_scopes() {
+        let path = temp_db("clear-history");
+        let db = migrate::open_primary(&path).unwrap();
+        let node_a = vec![0xAAu8; 16];
+        let node_b = vec![0xBBu8; 16];
+        db.write(|tx| {
+            tx.execute(
+                "INSERT INTO servers (id, name, secret_ciphertext) VALUES (1, 'a', X'01'), (2, 'b', X'02')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO server_node_bindings (server_id, node_uuid, valid_from, current, reason) \
+                 VALUES (1, ?1, 0, 1, 'enroll'), (2, ?2, 0, 1, 'enroll')",
+                rusqlite::params![&node_a, &node_b],
+            )?;
+            tx.execute(
+                "INSERT INTO server_runtimes (server_id, status, current_node_uuid) VALUES (1, 'online', ?1)",
+                [&node_a],
+            )?;
+            tx.execute(
+                "INSERT INTO telemetry_ingest_cursors (receiver_id, node_uuid, session_id, ack_through) \
+                 VALUES ('primary', ?1, X'0102030405060708090a0b0c0d0e0f10', 99)",
+                [&node_a],
+            )?;
+            // 2 条 server 1 监控历史（分别属 monitor 10 和 11）+ 1 条 server 2 + 1 条归并汇总行 server_id=0
+            tx.execute(
+                "INSERT INTO monitor_histories (monitor_id, server_id, avg_delay, up, down) \
+                 VALUES (10, 1, 0.0, 0, 2), (11, 1, 15.0, 2, 0), (10, 2, 12.0, 2, 0), (10, 0, 12.0, 2, 0)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO probe_sample_buckets (collector_uuid, server_id, kind, port, bucket_start, count) \
+                 VALUES ('c1', 1, 'icmp', 0, 100, 1), ('c1', 2, 'icmp', 0, 100, 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO probe_latests (collector_uuid, server_id, sampled_at, reachable) \
+                 VALUES ('c1', 1, 100, 1), ('c1', 2, 100, 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO state_rollups (node_uuid, resolution, window_start, window_end, sample_count, payload) \
+                 VALUES (?1, '1m', 60, 120, 1, X'00'), (?2, '1m', 60, 120, 1, X'00')",
+                rusqlite::params![&node_a, &node_b],
+            )?;
+            tx.execute(
+                "INSERT INTO transfers (server_id, \"in\", \"out\") VALUES (1, 100, 200), (2, 100, 200)",
+                [],
+            )?;
+
+            // 1) 仅清 server 1 的 monitor 10
+            let only_m10 = clear_server_history(
+                tx,
+                1,
+                &ServerHistoryClearScopes {
+                    monitor: true,
+                    probe: false,
+                    metrics: false,
+                },
+                Some(10),
+            )?
+            .expect("server 1 exists");
+            assert_eq!(only_m10.monitor_deleted, 1);
+            assert_eq!(only_m10.probe_deleted, 0);
+            assert_eq!(only_m10.metrics_deleted, 0);
+
+            let remaining_s1_mon: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM monitor_histories WHERE server_id = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(remaining_s1_mon, 1, "monitor 11 应保留");
+            let remaining_s1_rollup: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM state_rollups WHERE node_uuid = ?1",
+                [&node_a],
+                |r| r.get(0),
+            )?;
+            assert_eq!(remaining_s1_rollup, 1, "未勾选 metrics 时不得清 state_rollups");
+
+            // 2) 清理 server 1 全部三项范围
+            let all = clear_server_history(
+                tx,
+                1,
+                &ServerHistoryClearScopes {
+                    monitor: true,
+                    probe: true,
+                    metrics: true,
+                },
+                None,
+            )?
+            .expect("server 1 exists");
+            assert_eq!(all.monitor_deleted, 1);
+            assert_eq!(all.probe_deleted, 2);
+            assert_eq!(all.metrics_deleted, 2);
+            assert_eq!(all.node_uuids, vec![node_a.clone()]);
+
+            // 确认 server 2 与汇总行以及 server 1 自身配置/运行态/游标全部完好
+            for (sql, expected) in [
+                ("SELECT COUNT(*) FROM monitor_histories WHERE server_id = 1", 0),
+                ("SELECT COUNT(*) FROM monitor_histories WHERE server_id = 2", 1),
+                ("SELECT COUNT(*) FROM monitor_histories WHERE server_id = 0", 1),
+                ("SELECT COUNT(*) FROM probe_sample_buckets WHERE server_id = 2", 1),
+                ("SELECT COUNT(*) FROM state_rollups WHERE node_uuid = X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'", 0),
+                ("SELECT COUNT(*) FROM state_rollups WHERE node_uuid = X'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'", 1),
+                ("SELECT COUNT(*) FROM servers WHERE id = 1", 1),
+                ("SELECT COUNT(*) FROM server_runtimes WHERE server_id = 1", 1),
+                ("SELECT COUNT(*) FROM telemetry_ingest_cursors WHERE receiver_id = 'primary'", 1),
+            ] {
+                let got: i64 = tx.query_row(sql, [], |r| r.get(0))?;
+                assert_eq!(got, expected, "校验失败: {sql}");
+            }
+
+            // 3) 不存在的服务器返回 None
+            assert!(
+                clear_server_history(
+                    tx,
+                    999,
+                    &ServerHistoryClearScopes {
+                        monitor: true,
+                        ..Default::default()
+                    },
+                    None
+                )?
+                .is_none()
+            );
             Ok(())
         })
         .unwrap();

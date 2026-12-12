@@ -71,6 +71,10 @@ pub struct ApiShared {
     pub maintainer: Option<Arc<crate::telemetry::maintenance::DatabaseMaintainer>>,
     /// 通知引擎（test 端点与语言切换共用）。
     pub notifier: Option<Arc<crate::notify::Notifier>>,
+    /// 监控派发引擎（清理单台主机历史时同步清理内存滑窗与 pending）。
+    pub monitor: Option<Arc<crate::monitor::MonitorEngine>>,
+    /// 摄入存储（清理单台主机指标历史时同步清理内存 STATE 缓冲）。
+    pub telemetry_store: Option<Arc<crate::telemetry::store::Store>>,
     /// 公开端点失败节流（查看密码等单值秘密的爆破兜底）。
     pub throttle: Arc<super::rate_limit::FailureThrottle>,
 }

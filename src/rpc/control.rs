@@ -220,19 +220,18 @@ impl ControlHandler {
             .clone()
             .map(|caps| caps.enabled)
             .unwrap_or_default();
-        self.state.monitor().register_session(
+        let session_id = self.state.monitor().register_session(
             server_id,
             hello.node_uuid.clone(),
             capabilities,
             tx.clone(),
         );
-        let node_uuid = hello.node_uuid.clone();
         let outcome = self
             .control_loop(server_id, hello, stream, tx.clone())
             .await;
         self.state
             .monitor()
-            .unregister_session(server_id, &node_uuid);
+            .unregister_session(server_id, session_id);
         outcome
     }
 

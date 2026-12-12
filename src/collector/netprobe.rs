@@ -268,7 +268,13 @@ fn ping_loop(socket: &Socket, dest: &SockAddr, target: IpAddr, id: u16, ipv4: bo
         }
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 1500];
         let deadline = Instant::now() + ICMP_TIMEOUT;
-        while Instant::now() < deadline {
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            if remaining.is_zero() {
+                break;
+            }
+            if socket.set_read_timeout(Some(remaining)).is_err() {
+                break;
+            }
             match socket.recv_from(&mut buf) {
                 // 源地址必须等于目标：只比 type/id/seq 时，别的主机（或同一
                 // 主机上另一次并发探测）的回包会被误收，串扰就是这么来的。

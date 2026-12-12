@@ -148,13 +148,23 @@ impl MonitorRuntimeTracker {
     }
 }
 
+/// Control 流会话：单调会话序号 + 响应发送端 + hello 声明的探测 capabilities + 节点身份。
+struct ControlSession {
+    session_id: u64,
+    tx: mpsc::Sender<StdResult<proto::PrimaryControlResponse, tonic::Status>>,
+    capabilities: Vec<i32>,
+    node_uuid: Vec<u8>,
+}
+
 #[derive(Default)]
 struct EngineState {
+    next_session_id: u64,
     /// server_id → Control 流响应发送端 + capabilities。
     ///
-    /// 会话带 hello 的 node_uuid：同一 server 上换节点接管 Control 流必须
-    /// 能被判出来（Go `enroll.go:66` 正是拿它与重绑节点比对，不同即
-    /// FailedPrecondition），否则旧探针的响应端被静默替换、派发错人。
+    /// 会话带唯一 `session_id` 与 hello 的 `node_uuid`：
+    /// - 不同节点接管用 `node_uuid` 判冲突（Go `enroll.go:66` FailedPrecondition）；
+    /// - 同节点重连（如 24h 凭证刷新或网络闪断）后旧流断流收尾，必须比 `session_id`
+    ///   而非 `node_uuid`，否则旧流会把同一节点刚建好的新会话误删，导致此后最长 24h 不再派发探测。
     sessions: HashMap<i64, ControlSession>,
     pending: HashMap<String, PendingProbe>,
     /// monitor_id → 下次可派发时刻（按 duration 周期）。
@@ -168,13 +178,6 @@ struct EngineState {
 }
 
 use std::result::Result as StdResult;
-
-/// Control 流会话：响应发送端 + hello 声明的探测 capabilities + 节点身份。
-type ControlSession = (
-    mpsc::Sender<StdResult<proto::PrimaryControlResponse, tonic::Status>>,
-    Vec<i32>,
-    Vec<u8>,
-);
 
 /// 监控派发引擎。挂在 `AppState`；Control 流注册会话、回流结果。
 pub struct MonitorEngine {
@@ -200,35 +203,54 @@ impl MonitorEngine {
         }
     }
 
-    /// Control 流建流注册（capabilities 与 node_uuid 来自 hello）。
+    /// Control 流建流注册（capabilities 与 node_uuid 来自 hello），返回本条流唯一的 `session_id`。
     pub fn register_session(
         &self,
         server_id: i64,
         node_uuid: Vec<u8>,
         capabilities: Vec<i32>,
         tx: mpsc::Sender<StdResult<proto::PrimaryControlResponse, tonic::Status>>,
-    ) {
-        self.state
-            .lock()
-            .expect("monitor lock")
-            .sessions
-            .insert(server_id, (tx, capabilities, node_uuid));
+    ) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.next_session_id = state.next_session_id.wrapping_add(1).max(1);
+        let session_id = state.next_session_id;
+        state.sessions.insert(
+            server_id,
+            ControlSession {
+                session_id,
+                tx,
+                capabilities,
+                node_uuid,
+            },
+        );
+        session_id
     }
 
-    /// 注销必须带节点身份：只摘自己那一段。
+    /// 注销必须带本条流注册时拿到的 `session_id`：只摘自己那一条流。
     ///
-    /// 旧探针断流收尾时若按 server_id 无条件删，会把已在同一 server 上建流的
-    /// 新会话一起摘掉——探测派发从此静默中断（这正是审查记的
-    /// `control.rs:212-219`「注册/注销无会话标识」）。
-    pub fn unregister_session(&self, server_id: i64, node_uuid: &[u8]) {
+    /// 旧探针（或同一探针 24h 凭证刷新/闪断重连前的旧流）断流收尾时，
+    /// 若只按 `server_id` 或 `node_uuid` 删除，会把同节点刚建好的新会话一起摘掉——
+    /// 探测派发从此静默中断，直到下一次重连。
+    pub fn unregister_session(&self, server_id: i64, session_id: u64) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        match state.sessions.get(&server_id) {
-            Some((_, _, live)) if live.as_slice() == node_uuid => {
-                state.sessions.remove(&server_id);
-            }
-            // 已经是别的节点的会话了：不能替别人收尾。
-            _ => {}
+        if state
+            .sessions
+            .get(&server_id)
+            .is_some_and(|live| live.session_id == session_id)
+        {
+            state.sessions.remove(&server_id);
         }
+    }
+
+    /// 清理指定主机的内存聚合滑窗、在飞 pending 与证书缓存（清理监控历史后调用）。
+    pub fn clear_server_state(&self, server_id: i64, monitor_id: Option<i64>) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let matches = |mid: i64, sid: i64| sid == server_id && monitor_id.is_none_or(|m| m == mid);
+        state.samples.retain(|(mid, sid), _| !matches(*mid, *sid));
+        state.ssl_certs.retain(|(mid, sid), _| !matches(*mid, *sid));
+        state
+            .pending
+            .retain(|_, pending| !matches(pending.monitor_id, pending.server_id));
     }
 
     /// 该 server 上是否已有**别的节点**占着 Control 流。
@@ -239,7 +261,7 @@ impl MonitorEngine {
     pub fn session_node_conflict(&self, server_id: i64, node_uuid: &[u8]) -> bool {
         let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         match state.sessions.get(&server_id) {
-            Some((_, _, live)) => live.as_slice() != node_uuid,
+            Some(live) => live.node_uuid.as_slice() != node_uuid,
             None => false,
         }
     }
@@ -333,6 +355,16 @@ impl MonitorEngine {
 
             (monitor_id, window, transition, ssl_eval)
         };
+
+        if !successful {
+            tracing::debug!(
+                server_id,
+                monitor_id,
+                probe_id = %result.probe_id,
+                error = %data_text,
+                "探针服务探测失败"
+            );
+        }
 
         if let Some((avg_delay, up, down)) = window_summary {
             self.write_history_with_data(monitor_id, server_id, avg_delay, up, down, &data_text)
@@ -580,6 +612,59 @@ impl MonitorEngine {
         .flatten()
     }
 
+    /// 将本轮生成的派发项非阻塞投递给各自 Control 流。
+    ///
+    /// 必须使用 `try_send`：单台探针处于半开连接导致队列满时，阻塞 `.await` 会拖停
+    /// 全站所有探针的调度派发；投递失败立即摘除对应 `pending`，避免残留到过期。
+    fn send_dispatched(&self, items: Vec<DispatchItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let senders: HashMap<
+            i64,
+            mpsc::Sender<StdResult<proto::PrimaryControlResponse, tonic::Status>>,
+        > = {
+            let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state
+                .sessions
+                .iter()
+                .map(|(id, session)| (*id, session.tx.clone()))
+                .collect()
+        };
+        let mut dropped_ids = Vec::new();
+        for item in items {
+            let probe_id = item.request.probe_id.clone();
+            let Some(tx) = senders.get(&item.server_id) else {
+                dropped_ids.push(probe_id);
+                continue;
+            };
+            let response = proto::PrimaryControlResponse {
+                body: Some(proto::primary_control_response::Body::ProbeRequest(
+                    item.request,
+                )),
+            };
+            if let Err(err) = tx.try_send(Ok(response)) {
+                let reason = match err {
+                    mpsc::error::TrySendError::Full(_) => "发送队列已满",
+                    mpsc::error::TrySendError::Closed(_) => "流已关闭",
+                };
+                tracing::warn!(
+                    server_id = item.server_id,
+                    probe_id = %probe_id,
+                    reason,
+                    "probe 派发跳过"
+                );
+                dropped_ids.push(probe_id);
+            }
+        }
+        if !dropped_ids.is_empty() {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            for probe_id in dropped_ids {
+                state.pending.remove(&probe_id);
+            }
+        }
+    }
+
     /// 调度循环：1s 粒度扫描到期 monitor 并派发；顺带清理过期 pending。
     pub async fn run(self: Arc<Self>, shutdown: tokio::sync::watch::Receiver<bool>) {
         tracing::info!("监控派发循环启动");
@@ -590,27 +675,7 @@ impl MonitorEngine {
             tokio::select! {
                 _ = ticker.tick() => {
                     let items = self.dispatch_due().await;
-                    // 先克隆发送端再逐个 await（std Mutex 不跨 await）。
-                    let senders: Vec<(i64, mpsc::Sender<StdResult<proto::PrimaryControlResponse, tonic::Status>>)> = {
-                        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-                        state
-                            .sessions
-                            .iter()
-                            .map(|(id, (tx, _, _))| (*id, tx.clone()))
-                            .collect()
-                    };
-                    for item in items {
-                        if let Some((_, tx)) = senders.iter().find(|(id, _)| *id == item.server_id) {
-                            let response = proto::PrimaryControlResponse {
-                                body: Some(proto::primary_control_response::Body::ProbeRequest(
-                                    item.request,
-                                )),
-                            };
-                            if tx.send(Ok(response)).await.is_err() {
-                                tracing::warn!(server_id = item.server_id, "probe 派发失败：流已关闭");
-                            }
-                        }
-                    }
+                    self.send_dispatched(items);
                 }
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -630,7 +695,7 @@ impl MonitorEngine {
             state
                 .sessions
                 .iter()
-                .map(|(id, (_, caps, _))| (*id, caps.clone()))
+                .map(|(id, session)| (*id, session.capabilities.clone()))
                 .collect()
         };
         if sessions.is_empty() {
@@ -867,16 +932,28 @@ fn probe_request_for_monitor(
             ));
         }
         repo::MONITOR_TYPE_ICMP => {
+            let host = target.trim_start_matches('[').trim_end_matches(']').trim();
+            if host.is_empty() {
+                return None;
+            }
             request.target = Some(proto::probe_request::Target::Icmp(
                 proto::IcmpProbeRequest {
-                    host: target.to_string(),
+                    host: host.to_string(),
                     count: ICMP_COUNT,
                     timeout_ms: ICMP_TIMEOUT_MS,
                 },
             ));
         }
         repo::MONITOR_TYPE_TCP => {
-            let (host, port_text) = target.rsplit_once(':')?;
+            let (raw_host, port_text) = target.rsplit_once(':')?;
+            let host = raw_host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim();
+            if host.is_empty() {
+                return None;
+            }
             let port: u64 = port_text.parse().ok()?;
             if port == 0 || port > 65535 {
                 return None;
@@ -1228,18 +1305,144 @@ mod session_identity_tests {
     fn no_live_session_means_no_conflict() {
         let engine = engine("no-session");
         assert!(!engine.session_node_conflict(7, &[0x22; 16]));
-        engine.register_session(7, vec![0x11; 16], vec![], channel());
+        let sid = engine.register_session(7, vec![0x11; 16], vec![], channel());
         assert!(engine.session_node_conflict(7, &[0x22; 16]));
-        engine.unregister_session(7, &[0x22; 16]);
+        engine.unregister_session(7, sid + 99);
         assert!(
             engine.session_node_conflict(7, &[0x22; 16]),
-            "别的节点来注销不能摘掉在线会话"
+            "不匹配的 session_id 不能摘掉在线会话"
         );
-        engine.unregister_session(7, &[0x11; 16]);
+        engine.unregister_session(7, sid);
         assert!(
             !engine.session_node_conflict(7, &[0x22; 16]),
-            "本节点断流注销后该 server 应可被别的节点重绑"
+            "本会话断流注销后该 server 应可被别的节点重绑"
         );
+    }
+
+    /// 同节点重连（24h 凭证刷新或网络闪断）后旧流断流注销，绝对不能摘掉新流。
+    #[test]
+    fn same_node_stale_session_unregister_does_not_drop_new_session() {
+        let engine = engine("same-node-reconnect");
+        let node = vec![0x11; 16];
+        let cap = proto::AgentCapability::ProbeIcmp as i32;
+        let (old_tx, _old_rx) = mpsc::channel(4);
+        let (new_tx, mut new_rx) = mpsc::channel(4);
+
+        let old_sid = engine.register_session(7, node.clone(), vec![cap], old_tx);
+        let new_sid = engine.register_session(7, node.clone(), vec![cap], new_tx);
+        assert_ne!(old_sid, new_sid);
+
+        // 旧流稍后退出并注销：新流必须仍保留且可正常接收派发。
+        engine.unregister_session(7, old_sid);
+        engine.send_dispatched(vec![DispatchItem {
+            server_id: 7,
+            request: proto::ProbeRequest {
+                probe_id: "p-after-reconnect".into(),
+                ..Default::default()
+            },
+        }]);
+        let received = new_rx
+            .try_recv()
+            .expect("新流必须继续收到探测派发")
+            .expect("Ok frame");
+        assert!(matches!(
+            received.body,
+            Some(proto::primary_control_response::Body::ProbeRequest(req)) if req.probe_id == "p-after-reconnect"
+        ));
+    }
+
+    /// 某台探针发送队列满时不能阻塞其它探针派发，且应摘除跳过项的 pending。
+    #[test]
+    fn full_session_channel_does_not_block_other_servers_and_cleans_pending() {
+        let engine = engine("full-channel");
+        let (full_tx, _full_rx) = mpsc::channel(1);
+        full_tx
+            .try_send(Ok(proto::PrimaryControlResponse::default()))
+            .unwrap();
+        let (ok_tx, mut ok_rx) = mpsc::channel(4);
+        engine.register_session(7, vec![0x11; 16], vec![], full_tx);
+        engine.register_session(8, vec![0x22; 16], vec![], ok_tx);
+        {
+            let mut st = engine.state.lock().unwrap();
+            st.pending.insert(
+                "p-full".into(),
+                PendingProbe {
+                    monitor_id: 1,
+                    server_id: 7,
+                    expires: Instant::now() + PENDING_TTL,
+                },
+            );
+            st.pending.insert(
+                "p-ok".into(),
+                PendingProbe {
+                    monitor_id: 1,
+                    server_id: 8,
+                    expires: Instant::now() + PENDING_TTL,
+                },
+            );
+        }
+
+        engine.send_dispatched(vec![
+            DispatchItem {
+                server_id: 7,
+                request: proto::ProbeRequest {
+                    probe_id: "p-full".into(),
+                    ..Default::default()
+                },
+            },
+            DispatchItem {
+                server_id: 8,
+                request: proto::ProbeRequest {
+                    probe_id: "p-ok".into(),
+                    ..Default::default()
+                },
+            },
+        ]);
+
+        assert!(ok_rx.try_recv().is_ok(), "健康探针必须照常收到派发");
+        let st = engine.state.lock().unwrap();
+        assert!(
+            !st.pending.contains_key("p-full"),
+            "跳过项 pending 必须清理"
+        );
+        assert!(st.pending.contains_key("p-ok"), "成功项 pending 应保留");
+    }
+
+    #[test]
+    fn tcp_and_icmp_probe_request_strips_ipv6_brackets() {
+        let tcp_row = repo::MonitorRow {
+            id: 1,
+            name: "edge-v6".into(),
+            monitor_type: repo::MONITOR_TYPE_TCP,
+            target: "[2001:db8::1]:443".into(),
+            skip_servers_raw: "[]".into(),
+            duration: 30,
+            notify: false,
+            notification_tag: String::new(),
+            cover: 0,
+            enable_show_in_service: true,
+            min_latency: 0.0,
+            max_latency: 0.0,
+            latency_notify: false,
+            created_at_nanos: None,
+            updated_at_nanos: None,
+        };
+        let req = probe_request_for_monitor(&tcp_row, 0).expect("valid IPv6 TCP target");
+        assert!(matches!(
+            req.target,
+            Some(proto::probe_request::Target::Tcp(t)) if t.host == "2001:db8::1" && t.port == 443
+        ));
+
+        let icmp_row = repo::MonitorRow {
+            monitor_type: repo::MONITOR_TYPE_ICMP,
+            target: "[2001:db8::1]".into(),
+            ..tcp_row
+        };
+        let req = probe_request_for_monitor(&icmp_row, 0).expect("valid IPv6 ICMP target");
+        assert!(matches!(
+            req.target,
+            Some(proto::probe_request::Target::Icmp(i)) if i.host == "2001:db8::1"
+        ));
     }
 
     /// hello 长度已在建流前校验，会话里存的必然是 16 字节；

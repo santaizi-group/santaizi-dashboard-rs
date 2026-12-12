@@ -5,7 +5,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { AppDrawer, AppEmpty } from '@santaizi/ui'
 import MonitorEditorDialog from '@/components/editors/MonitorEditorDialog.vue'
-import { deleteMonitor, listAllServersPaged, listMonitorHistory, listMonitors, type ResourceRecord } from '@/api/adminApi'
+import { clearServerHistory, deleteMonitor, listAllServersPaged, listMonitorHistory, listMonitors, type ResourceRecord } from '@/api/adminApi'
 import { formatAdminValue } from '@/composables/format'
 import { notifyAPIError } from '@/composables/notify'
 import { PAGE_SIZES, readStoredPageSize, writeStoredPageSize } from '@/composables/pageSize'
@@ -15,7 +15,7 @@ import type { MonitorRecord } from '@/types/admin'
 const { t, te, locale } = useI18n()
 const route = useRoute()
 const loading = ref(false), editor = ref(false), historyDrawer = ref(false), historyLoading = ref(false)
-const items = ref<MonitorRecord[]>([]), selected = ref<MonitorRecord[]>([]), editing = ref<MonitorRecord>(), history = ref<ResourceRecord[]>([]), historyTitle = ref('')
+const items = ref<MonitorRecord[]>([]), selected = ref<MonitorRecord[]>([]), editing = ref<MonitorRecord>(), history = ref<ResourceRecord[]>([]), historyTitle = ref(''), historyMonitor = ref<MonitorRecord>()
 const serverNames = ref<Record<number, string>>({})
 let serverNamesLoaded = false
 const total = ref(0)
@@ -76,6 +76,7 @@ function historyServerLabel(row: ResourceRecord) {
 }
 
 async function showHistory(item: MonitorRecord) {
+  historyMonitor.value = item
   historyTitle.value = item.name
   historyDrawer.value = true
   historyLoading.value = true
@@ -89,6 +90,28 @@ async function showHistory(item: MonitorRecord) {
     notifyAPIError(error, t as never, te)
   } finally {
     historyLoading.value = false
+  }
+}
+
+async function clearHostHistory(row: ResourceRecord) {
+  const monitor = historyMonitor.value
+  const serverId = Number(row.server_id)
+  if (!monitor || !Number.isFinite(serverId) || serverId <= 0) return
+  try {
+    await ElMessageBox.confirm(
+      t('clearServerMonitorHistoryConfirm', { server: historyServerLabel(row) }),
+      t('clearServerHistory'),
+      { type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  try {
+    const result = await clearServerHistory(serverId, { scopes: ['monitor'], monitor_id: monitor.id })
+    ElMessage.success(t('clearHistoryDone', { count: result.deleted }))
+    await showHistory(monitor)
+  } catch (error) {
+    notifyAPIError(error, t as never, te)
   }
 }
 
@@ -141,13 +164,28 @@ onMounted(async () => {
     <div class="pagination"><el-pagination v-model:current-page="query.page" v-model:page-size="query.page_size" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" :total="total" @change="load"/></div>
   </section>
   <MonitorEditorDialog v-model="editor" :value="editing" @saved="load"/>
-  <AppDrawer v-model="historyDrawer" :title="`${t('monitorHistory')} · ${historyTitle}`" mode="view" size="min(840px,96vw)">
+  <AppDrawer v-model="historyDrawer" :title="`${t('monitorHistory')} · ${historyTitle}`" mode="view" size="min(960px,96vw)">
     <el-table v-loading="historyLoading" :data="history">
-      <el-table-column prop="created_at" :label="t('createdAt')" min-width="190"><template #default="{row}">{{ display(row.created_at,'created_at') }}</template></el-table-column>
-      <el-table-column :label="t('host')" min-width="150" show-overflow-tooltip><template #default="{row}">{{ historyServerLabel(row) }}</template></el-table-column>
-      <el-table-column prop="avg_delay" :label="t('averageLatency')" width="140"/>
-      <el-table-column prop="up" :label="t('upCount')" width="110"/>
-      <el-table-column prop="down" :label="t('downCount')" width="110"/>
+      <el-table-column prop="created_at" :label="t('createdAt')" min-width="170"><template #default="{row}">{{ display(row.created_at,'created_at') }}</template></el-table-column>
+      <el-table-column :label="t('host')" min-width="140" show-overflow-tooltip><template #default="{row}">{{ historyServerLabel(row) }}</template></el-table-column>
+      <el-table-column prop="avg_delay" :label="t('averageLatency')" width="110"/>
+      <el-table-column prop="up" :label="t('upCount')" width="90"/>
+      <el-table-column prop="down" :label="t('downCount')" width="90"/>
+      <el-table-column prop="data" :label="t('resultDetail')" min-width="180" show-overflow-tooltip><template #default="{row}">{{ row.data || '—' }}</template></el-table-column>
+      <el-table-column :label="t('actions')" width="72" fixed="right">
+        <template #default="{row}">
+          <el-button
+            v-if="Number(row.server_id) > 0"
+            text
+            class="actions-icon"
+            type="danger"
+            :aria-label="t('clearServerHistory')"
+            @click="clearHostHistory(row)"
+          >
+            <i class="ri-eraser-line"></i>
+          </el-button>
+        </template>
+      </el-table-column>
       <template #empty><AppEmpty icon="ri-line-chart-line" :description="t('noData')"/></template>
     </el-table>
   </AppDrawer>

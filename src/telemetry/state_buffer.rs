@@ -82,6 +82,17 @@ impl StateSampleBuffer {
             .collect()
     }
 
+    /// 清理指定节点的待聚合内存样本（单台主机清理指标历史时调用，防止旧样本 1 分钟后再次落库）。
+    pub fn remove_for_nodes(&self, nodes: &[Vec<u8>]) -> usize {
+        if nodes.is_empty() {
+            return 0;
+        }
+        let mut samples = self.samples.lock().unwrap_or_else(|err| err.into_inner());
+        let before = samples.len();
+        samples.retain(|_, sample| !nodes.iter().any(|node| node == &sample.node_uuid));
+        before.saturating_sub(samples.len())
+    }
+
     pub fn len(&self) -> usize {
         self.samples
             .lock()

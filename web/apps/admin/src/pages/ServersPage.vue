@@ -10,6 +10,7 @@ import ServerGroupManagerDialog from '@/components/editors/ServerGroupManagerDia
 import ServerImportDialog from '@/components/editors/ServerImportDialog.vue'
 import InstallAgentDialog from '@/components/InstallAgentDialog.vue'
 import UpgradeAgentDialog from '@/components/UpgradeAgentDialog.vue'
+import ClearServerHistoryDialog from '@/components/ClearServerHistoryDialog.vue'
 import ProbePathDialog from '@/components/ProbePathDialog.vue'
 import TrafficHistoryPanel from '@/components/TrafficHistoryPanel.vue'
 import CopyableText from '@/components/CopyableText.vue'
@@ -36,8 +37,8 @@ import { hostCoverageIcon, hostCoverageTone, hostListTone } from '@/domain/serve
 
 const { t, te, locale } = useI18n()
 const route = useRoute()
-const loading = ref(false), editor = ref(false), installDialog = ref(false), upgradeDialog = ref(false), groupManager = ref(false), importer = ref(false)
-const items = ref<ServerRecord[]>([]), selected = ref<ServerRecord[]>([]), editing = ref<ServerRecord>(), installServer = ref<ServerRecord>(), installSecret = ref(''), upgradeServer = ref<ServerRecord>()
+const loading = ref(false), editor = ref(false), installDialog = ref(false), upgradeDialog = ref(false), clearHistoryDialog = ref(false), groupManager = ref(false), importer = ref(false)
+const items = ref<ServerRecord[]>([]), selected = ref<ServerRecord[]>([]), editing = ref<ServerRecord>(), installServer = ref<ServerRecord>(), installSecret = ref(''), upgradeServer = ref<ServerRecord>(), clearHistoryServer = ref<ServerRecord>()
 const importFile = ref<HTMLInputElement>(), importDocument = ref<ServerBackup>(), importItems = ref<ServerImportPreviewItem[]>([]), exporting = ref(false)
 const serverGroups = ref<string[]>([])
 const total = ref(0)
@@ -373,6 +374,13 @@ function openProbe(row: ProbePath) {
 function onSelect(row: ServerRecord, checked: boolean | string | number) { selected.value = toggleRowSelection(selected.value, row, !!checked) }
 function showInstall(server: ServerRecord, secret = '') { installServer.value = server; installSecret.value = secret; installDialog.value = true }
 function showUpgrade(server: ServerRecord) { upgradeServer.value = server; upgradeDialog.value = true }
+function showClearHistory(server: ServerRecord) { clearHistoryServer.value = server; clearHistoryDialog.value = true }
+async function onServerHistoryCleared(serverId: number) {
+  await load()
+  if (historyDrawer.value && historyServer.value?.id === serverId) {
+    await showHistory(historyServer.value, historyTab.value)
+  }
+}
 async function copyDefaultInstall(server: ServerRecord) {
   if (copyingInstall.value) return
   copyingInstall.value = server.id
@@ -690,6 +698,7 @@ onUnmounted(() => { hoverMedia?.removeEventListener('change', onHoverMediaChange
                   <el-dropdown-item @click="showHistory(row)"><i class="ri-history-line"></i>{{ t('availabilityHistory') }}</el-dropdown-item>
                   <el-dropdown-item @click="resetSecret(row)"><i class="ri-key-2-line"></i>{{ t('resetSecret') }}</el-dropdown-item>
                   <el-dropdown-item @click="resetAvailabilityHistory(row)"><i class="ri-restart-line"></i>{{ t('resetAvailability') }}</el-dropdown-item>
+                  <el-dropdown-item @click="showClearHistory(row)"><i class="ri-eraser-line"></i>{{ t('clearServerHistory') }}</el-dropdown-item>
                   <el-dropdown-item divided @click="removeOne(row)"><i class="ri-delete-bin-6-line"></i>{{ t('delete') }}</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
@@ -736,6 +745,7 @@ onUnmounted(() => { hoverMedia?.removeEventListener('change', onHoverMediaChange
                     <el-dropdown-item @click="showHistory(row)"><i class="ri-history-line"></i>{{ t('availabilityHistory') }}</el-dropdown-item>
                     <el-dropdown-item @click="resetSecret(row)"><i class="ri-key-2-line"></i>{{ t('resetSecret') }}</el-dropdown-item>
                     <el-dropdown-item @click="resetAvailabilityHistory(row)"><i class="ri-restart-line"></i>{{ t('resetAvailability') }}</el-dropdown-item>
+                    <el-dropdown-item @click="showClearHistory(row)"><i class="ri-eraser-line"></i>{{ t('clearServerHistory') }}</el-dropdown-item>
                     <el-dropdown-item divided @click="removeOne(row)"><i class="ri-delete-bin-6-line"></i>{{ t('delete') }}</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
@@ -784,6 +794,7 @@ onUnmounted(() => { hoverMedia?.removeEventListener('change', onHoverMediaChange
   <ServerImportDialog v-model="importer" :document="importDocument" :items="importItems" @applied="onGroupsChanged"/>
   <InstallAgentDialog v-model="installDialog" :server="installServer" :secret="installSecret"/>
   <UpgradeAgentDialog v-model="upgradeDialog" :server="upgradeServer"/>
+  <ClearServerHistoryDialog v-model="clearHistoryDialog" :server="clearHistoryServer" @cleared="onServerHistoryCleared"/>
   <AppDialog v-model="batchGroupDialog" :title="t('batchGroup')" mode="edit" :dirty="batchGroupDirty" :submitting="batchGroupSaving" width="min(440px, 94vw)">
     <el-form label-position="top" @submit.prevent="submitBatchGroup">
       <el-form-item :label="t('group')">

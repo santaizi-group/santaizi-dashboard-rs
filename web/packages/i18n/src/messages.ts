@@ -464,6 +464,12 @@ const editorZhCN = {
   undoClearPassword: '撤销清除', passwordPendingClear: '保存后将清除查看密码；输入新密码则改为更新',
   failureAlert: '故障通知', latencyThresholdRequired: '开启延迟告警时，最低或最高延迟至少填写一项大于 0', latencyThresholdOrderInvalid: '最低延迟不能大于最高延迟',
   confirmOverwritePreset: '切换预设将覆盖当前填写的请求配置，确认继续吗？', allStatus: '全部状态',
+  clearServerHistory: '清理监控历史', clearHistoryScope: '清理范围',
+  clearHistoryScopeMonitor: '网络与服务监控历史', clearHistoryScopeProbe: '从端探测历史', clearHistoryScopeMetrics: '系统指标历史',
+  clearHistoryMetricsWarning: '清理系统指标历史将同步清零该主机当前周期的流量统计。',
+  clearHistoryScopeRequired: '请至少选择一项清理范围', clearHistoryDone: '已清理 {count} 条历史记录',
+  clearServerMonitorHistoryConfirm: '确认清理主机「{server}」在当前监控项下的历史记录吗？',
+  clearAction: '确认清理', resultDetail: '详情',
 }
 
 const editorZhTW = {
@@ -517,6 +523,12 @@ const editorZhTW = {
   undoClearPassword: '撤銷清除', passwordPendingClear: '儲存後將清除查看密碼；輸入新密碼則改為更新',
   failureAlert: '故障通知', latencyThresholdRequired: '開啟延遲警報時，最低或最高延遲至少填寫一項大於 0', latencyThresholdOrderInvalid: '最低延遲不能大於最高延遲',
   confirmOverwritePreset: '切換預設將覆蓋目前填寫的請求設定，確定繼續嗎？', allStatus: '全部狀態',
+  clearServerHistory: '清理監控歷史', clearHistoryScope: '清理範圍',
+  clearHistoryScopeMonitor: '網路與服務監控歷史', clearHistoryScopeProbe: '從端探測歷史', clearHistoryScopeMetrics: '系統指標歷史',
+  clearHistoryMetricsWarning: '清理系統指標歷史將同步歸零該主機目前週期的流量統計。',
+  clearHistoryScopeRequired: '請至少選擇一項清理範圍', clearHistoryDone: '已清理 {count} 筆歷史記錄',
+  clearServerMonitorHistoryConfirm: '確定清理主機「{server}」在目前監控項下的歷史記錄嗎？',
+  clearAction: '確認清理', resultDetail: '詳情',
 }
 
 const editorEnUS = {
@@ -568,6 +580,12 @@ const editorEnUS = {
   undoClearPassword: 'Keep password', passwordPendingClear: 'Will be cleared on save; enter a new password to replace instead',
   failureAlert: 'Failure alert', latencyThresholdRequired: 'Enter a minimum or maximum latency greater than 0', latencyThresholdOrderInvalid: 'Minimum latency cannot exceed maximum latency',
   confirmOverwritePreset: 'Switching presets will overwrite the current request configuration. Continue?', allStatus: 'All status',
+  clearServerHistory: 'Clear monitor history', clearHistoryScope: 'Data to clear',
+  clearHistoryScopeMonitor: 'Network & service monitor history', clearHistoryScopeProbe: 'Probe collector history', clearHistoryScopeMetrics: 'System metrics history',
+  clearHistoryMetricsWarning: 'Clearing system metrics also resets this host’s current-cycle traffic usage.',
+  clearHistoryScopeRequired: 'Select at least one category to clear', clearHistoryDone: 'Cleared {count} history records',
+  clearServerMonitorHistoryConfirm: 'Clear monitor history for host "{server}" under this monitor?',
+  clearAction: 'Clear', resultDetail: 'Detail',
 }
 
 const editorEsES = {
@@ -619,6 +637,12 @@ const editorEsES = {
   undoClearPassword: 'Conservar contraseña', passwordPendingClear: 'Se borrará al guardar; introduce una nueva contraseña para reemplazarla',
   failureAlert: 'Alerta de fallo', latencyThresholdRequired: 'Introduce una latencia mínima o máxima mayor que 0', latencyThresholdOrderInvalid: 'La latencia mínima no puede superar a la máxima',
   confirmOverwritePreset: 'Cambiar el preajuste sobrescribirá la configuración actual. ¿Continuar?', allStatus: 'Todos los estados',
+  clearServerHistory: 'Limpiar historial de monitorización', clearHistoryScope: 'Datos a borrar',
+  clearHistoryScopeMonitor: 'Historial de red y servicios', clearHistoryScopeProbe: 'Historial de sondas', clearHistoryScopeMetrics: 'Historial de métricas del sistema',
+  clearHistoryMetricsWarning: 'Borrar las métricas del sistema también reinicia el tráfico del ciclo actual.',
+  clearHistoryScopeRequired: 'Selecciona al menos una categoría', clearHistoryDone: 'Se eliminaron {count} registros',
+  clearServerMonitorHistoryConfirm: '¿Borrar el historial del host "{server}" para este monitor?',
+  clearAction: 'Limpiar', resultDetail: 'Detalle',
 }
 
 const commonZhTW = {

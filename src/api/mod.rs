@@ -304,6 +304,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         secrets: state.secrets_arc(),
         maintainer: state.maintainer(),
         notifier: Some(state.notifier()),
+        monitor: Some(state.monitor()),
+        telemetry_store: Some(Arc::clone(state.telemetry_store())),
         throttle: Arc::new(rate_limit::FailureThrottle::default()),
     };
     Router::new()

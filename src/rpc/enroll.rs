@@ -218,7 +218,7 @@ mod tests {
 
         // node_a 建立在线 Control 会话期间，node_b 尝试换绑必须被拒为 FailedPrecondition。
         let (tx, _rx) = tokio::sync::mpsc::channel(2);
-        state
+        let session_id = state
             .monitor()
             .register_session(7, node_a.clone(), vec![], tx);
         let err = handler
@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(bound, Some(7), "原在线绑定不得被覆盖");
 
         // node_a 离线断流后，node_b 允许正常换绑。
-        state.monitor().unregister_session(7, &node_a);
+        state.monitor().unregister_session(7, session_id);
         handler
             .issue_agent_certificate(7, &node_b, &csr_b, true)
             .await

@@ -519,6 +519,32 @@ paths:
           $ref: '#/components/responses/ObjectResponse'
         default:
           $ref: '#/components/responses/Problem'
+  /api/v2/admin/servers/{serverId}/clear-history:
+    parameters:
+    - $ref: '#/components/parameters/ServerId'
+    post:
+      tags:
+      - Servers
+      summary: 清理单台主机历史监控记录
+      operationId: clearServerHistory
+      x-ui-route: /admin/servers
+      security:
+      - cookieAuth: []
+        csrfHeader: []
+      - bearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServerHistoryClearRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/ServerHistoryClearResponse'
+        default:
+          $ref: '#/components/responses/Problem'
   /api/v2/admin/servers/{serverId}/credential:
     parameters:
     - $ref: '#/components/parameters/ServerId'
@@ -5712,6 +5738,51 @@ components:
             $ref: '#/components/schemas/GenericObject'
         meta:
           $ref: '#/components/schemas/Meta'
+    ServerHistoryClearRequest:
+      type: object
+      properties:
+        scopes:
+          type: array
+          description: 清理范围（缺省为 ["monitor"]）
+          items:
+            type: string
+            enum:
+            - monitor
+            - probe
+            - metrics
+        monitor_id:
+          type: integer
+          format: int64
+          description: 仅清理指定服务监控项的历史（需包含 monitor 范围）
+    ServerHistoryClearResult:
+      type: object
+      required:
+      - server_id
+      - scopes
+      - deleted
+      - monitor_deleted
+      - probe_deleted
+      - metrics_deleted
+      properties:
+        server_id:
+          type: integer
+          format: int64
+        scopes:
+          type: array
+          items:
+            type: string
+        deleted:
+          type: integer
+          format: int64
+        monitor_deleted:
+          type: integer
+          format: int64
+        probe_deleted:
+          type: integer
+          format: int64
+        metrics_deleted:
+          type: integer
+          format: int64
   requestBodies:
     GenericObject:
       required: true
@@ -6743,3 +6814,14 @@ components:
                   $ref: '#/components/schemas/TelemetryAlertRecord'
               meta:
                 $ref: '#/components/schemas/Meta'
+    ServerHistoryClearResponse:
+      description: Cleared server history summary
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+            - data
+            properties:
+              data:
+                $ref: '#/components/schemas/ServerHistoryClearResult'

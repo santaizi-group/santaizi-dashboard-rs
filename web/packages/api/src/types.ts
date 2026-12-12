@@ -132,6 +132,22 @@ export interface CollectorRecord {
   scopes?: Array<{ type: string; value: string }>
 }
 
+export type ServerHistoryClearScope = 'monitor' | 'probe' | 'metrics'
+
+export interface ServerHistoryClearRequest {
+  scopes?: ServerHistoryClearScope[]
+  monitor_id?: number
+}
+
+export interface ServerHistoryClearResult {
+  server_id: number
+  scopes: ServerHistoryClearScope[]
+  deleted: number
+  monitor_deleted: number
+  probe_deleted: number
+  metrics_deleted: number
+}
+
 export interface ResourceRecord { id?: number | string; [key: string]: unknown }
 export interface ResourceQuery {
   page?: number

@@ -2,7 +2,8 @@ import * as api from '@santaizi/api'
 import type {
   AlertRuleWriteBody, CollectorRecord, DDNSProfileWriteBody, MonitorWriteBody,
   NATTunnelWriteBody, NotificationChannelWriteBody, ResourceQuery, ResourceRecord,
-  ScriptCommand, ServerBackup, ServerImportWrite, ServerRecord, ServerWriteBody,
+  ScriptCommand, ServerBackup, ServerHistoryClearRequest, ServerHistoryClearResult,
+  ServerHistoryClearScope, ServerImportWrite, ServerRecord, ServerWriteBody,
   BotSettingsWrite, BotChatWrite, BotBindCodeWrite, BotReportWrite,
 } from '@santaizi/api'
 import type {
@@ -62,6 +63,7 @@ export const updateServer = (id: number, body: ServerWriteBody) => api.updateSer
 export const deleteServer = api.deleteServer
 export const resetServerSecret = api.resetServerSecret
 export const resetServerAvailability = api.resetServerAvailability
+export const clearServerHistory = api.clearServerHistory
 export const batchUpdateServerGroup = api.batchUpdateServerGroup
 export const batchDeleteServers = api.batchDeleteServers
 export const updateServerDisplayIndex = (id: number, displayIndex: number) => api.updateServerDisplayIndex(id, { display_index: displayIndex })
@@ -122,4 +124,7 @@ export async function listNotificationGroups() {
   return [...new Set(result.data.map(item => item.tag).filter(Boolean))].sort()
 }
 
-export type { CollectorRecord, ResourceRecord, ServerRecord, ScriptCommand }
+export type {
+  CollectorRecord, ResourceRecord, ServerHistoryClearRequest,
+  ServerHistoryClearResult, ServerHistoryClearScope, ServerRecord, ScriptCommand,
+}
